@@ -1,0 +1,16 @@
+dfx identity use default
+dfx canister call safefi deposit_demo '(200_000: nat)'
+dfx canister call safefi register_contract '("dex-v1", variant { Low })'
+dfx canister call safefi quote_premium '("dex-v1", 100_000:nat)'
+dfx canister call safefi buy_policy '("pol1","dex-v1",100_000:nat, null)'
+dfx canister call safefi file_claim '("cl1","pol1","reentrancy bug","ipfs://evidence...",20_000:nat)'
+
+dfx identity use committee1
+dfx canister call safefi vote_claim '("cl1", true)'
+dfx identity use committee2
+dfx canister call safefi vote_claim '("cl1", true)'
+
+dfx identity use default
+dfx canister call safefi pay_claim '("cl1")'
+dfx canister call safefi balance_of '(null)'
+dfx canister call safefi treasury_balance

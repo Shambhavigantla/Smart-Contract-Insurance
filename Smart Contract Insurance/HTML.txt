@@ -1,0 +1,134 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>SafeFi — Smart Contract Insurance (ICP)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; margin: 24px; }
+    section { border: 1px solid #ddd; padding: 12px; border-radius: 10px; margin-bottom: 16px; }
+    input, select, button { padding: 8px; margin: 4px 0; width: 100%; max-width: 520px; }
+    pre { background: #f7f7f7; padding: 12px; border-radius: 8px; overflow:auto; }
+  </style>
+</head>
+<body>
+  <h2>SafeFi (Rust · ICP)</h2>
+  <p>After deploy, replace <code>{{CANISTER_ID}}</code> with your <em>safefi</em> canister id.</p>
+
+  <section>
+    <h3>Register Contract</h3>
+    <input id="c_id" placeholder="contract id (e.g., dex-v1)">
+    <select id="c_risk"><option>Low</option><option>Medium</option><option>High</option></select>
+    <button id="btn_register">Register</button>
+  </section>
+
+  <section>
+    <h3>Quote & Buy Policy</h3>
+    <input id="p_contract" placeholder="contract id">
+    <input id="p_coverage" type="number" placeholder="coverage (e.g. 100000)">
+    <button id="btn_quote">Quote Premium</button>
+    <div id="quote_out"></div><br>
+    <input id="p_id" placeholder="policy id (e.g., pol1)">
+    <button id="btn_buy">Buy Policy</button>
+  </section>
+
+  <section>
+    <h3>File Claim</h3>
+    <input id="cl_id" placeholder="claim id (cl1)">
+    <input id="cl_policy" placeholder="policy id (pol1)">
+    <input id="cl_reason" placeholder="reason">
+    <input id="cl_evidence" placeholder="evidence URI">
+    <input id="cl_payout" type="number" placeholder="payout amount">
+    <button id="btn_claim">File Claim</button>
+  </section>
+
+  <section>
+    <h3>View</h3>
+    <input id="view_policy" placeholder="policy id">
+    <button id="btn_view_policy">Get Policy</button>
+    <pre id="out_policy"></pre>
+
+    <input id="view_claim" placeholder="claim id">
+    <button id="btn_view_claim">Get Claim</button>
+    <pre id="out_claim"></pre>
+  </section>
+
+  <script type="module">
+    import { HttpAgent, Actor } from "https://unpkg.com/@dfinity/agent/dist/agent.min.js";
+
+    const canisterId = "{{CANISTER_ID}}"; // set after `dfx deploy`
+
+    const idlFactory = ({ IDL }) => {
+      const RiskLevel = IDL.Variant({ 'Low': IDL.Null, 'Medium': IDL.Null, 'High': IDL.Null });
+      const ContractMeta = IDL.Record({ id: IDL.Text, owner: IDL.Principal, risk: RiskLevel, registered_at: IDL.Nat64 });
+      const Policy = IDL.Record({
+        policy_id: IDL.Text, contract_id: IDL.Text, buyer: IDL.Principal,
+        coverage_amount: IDL.Nat64, premium_paid: IDL.Nat64, active: IDL.Bool,
+        purchased_at: IDL.Nat64, expires_at: IDL.Nat64
+      });
+      const ClaimStatus = IDL.Variant({ 'Filed': IDL.Null, 'Approved': IDL.Null, 'Rejected': IDL.Null, 'Paid': IDL.Null });
+      const Claim = IDL.Record({
+        claim_id: IDL.Text, policy_id: IDL.Text, filed_by: IDL.Principal, reason: IDL.Text,
+        evidence_uri: IDL.Text, filed_at: IDL.Nat64, status: ClaimStatus,
+        approvals: IDL.Vec(IDL.Principal), rejections: IDL.Vec(IDL.Principal),
+        payout_amount: IDL.Nat64, paid_at: IDL.Opt(IDL.Nat64)
+      });
+      return IDL.Service({
+        register_contract: IDL.Func([IDL.Text, RiskLevel], [IDL.Result(IDL.Null, IDL.Text)], []),
+        quote_premium: IDL.Func([IDL.Text, IDL.Nat64], [IDL.Result(IDL.Nat64, IDL.Text)], ['query']),
+        deposit_demo: IDL.Func([IDL.Nat64], [], []),
+        balance_of: IDL.Func([IDL.Opt(IDL.Principal)], [IDL.Nat64], ['query']),
+        buy_policy: IDL.Func([IDL.Text, IDL.Text, IDL.Nat64, IDL.Opt(IDL.Nat32)], [IDL.Result(IDL.Null, IDL.Text)], []),
+        file_claim: IDL.Func([IDL.Text, IDL.Text, IDL.Text, IDL.Text, IDL.Nat64], [IDL.Result(IDL.Null, IDL.Text)], []),
+        vote_claim: IDL.Func([IDL.Text, IDL.Bool], [IDL.Result(IDL.Tuple(ClaimStatus, IDL.Nat32, IDL.Nat32), IDL.Text)], []),
+        pay_claim: IDL.Func([IDL.Text], [IDL.Result(ClaimStatus, IDL.Text)], []),
+        get_policy: IDL.Func([IDL.Text], [IDL.Opt(Policy)], ['query']),
+        get_claim: IDL.Func([IDL.Text], [IDL.Opt(Claim)], ['query']),
+        get_contract: IDL.Func([IDL.Text], [IDL.Opt(ContractMeta)], ['query']),
+        treasury_balance: IDL.Func([], [IDL.Nat64], ['query']),
+      });
+    };
+
+    const agent = new HttpAgent();
+    // For local replica only:
+    // await agent.fetchRootKey();
+    const can = Actor.createActor(idlFactory, { agent, canisterId });
+
+    const $ = (id) => document.getElementById(id);
+
+    $("btn_register").onclick = async () => {
+      const riskSel = $("c_risk").value;
+      const risk = { [riskSel]: null };
+      const r = await can.register_contract($("c_id").value, risk);
+      alert(JSON.stringify(r));
+    };
+
+    $("btn_quote").onclick = async () => {
+      const r = await can.quote_premium($("p_contract").value, BigInt($("p_coverage").value));
+      $("quote_out").textContent = JSON.stringify(r);
+    };
+
+    $("btn_buy").onclick = async () => {
+      const r = await can.buy_policy($("p_id").value, $("p_contract").value, BigInt($("p_coverage").value), []);
+      alert(JSON.stringify(r));
+    };
+
+    $("btn_claim").onclick = async () => {
+      const r = await can.file_claim(
+        $("cl_id").value, $("cl_policy").value, $("cl_reason").value, $("cl_evidence").value, BigInt($("cl_payout").value)
+      );
+      alert(JSON.stringify(r));
+    };
+
+    $("btn_view_policy").onclick = async () => {
+      const r = await can.get_policy($("view_policy").value);
+      $("out_policy").textContent = JSON.stringify(r, null, 2);
+    };
+
+    $("btn_view_claim").onclick = async () => {
+      const r = await can.get_claim($("view_claim").value);
+      $("out_claim").textContent = JSON.stringify(r, null, 2);
+    };
+  </script>
+</body>
+</html>

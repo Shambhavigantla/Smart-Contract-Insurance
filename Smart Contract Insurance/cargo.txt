@@ -1,0 +1,14 @@
+[package]
+name = "safefi"
+version = "0.1.0"
+edition = "2021"
+authors = ["Your Name"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+candid = "0.10"
+ic-cdk = "0.15"
+ic-cdk-macros = "0.15"
+serde = { version = "1", features = ["derive"] }

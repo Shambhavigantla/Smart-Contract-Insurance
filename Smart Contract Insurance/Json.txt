@@ -1,0 +1,13 @@
+{
+  "canisters": {
+    "safefi": {
+      "type": "rust",
+      "main": "src/safefi/lib.rs"
+    },
+    "safefi_assets": {
+      "type": "assets",
+      "source": ["src/safefi_assets"]
+    }
+  },
+  "version": 1
+}

@@ -1,0 +1,286 @@
+use candid::{CandidType, Deserialize, Principal};
+use ic_cdk::api::time;
+use ic_cdk::{caller};
+use ic_cdk_macros::{init, post_upgrade, pre_upgrade, query, update};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+pub enum RiskLevel { Low, Medium, High }
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+pub struct ContractMeta {
+    pub id: String,              // external smart-contract id / address / URL
+    pub owner: Principal,
+    pub risk: RiskLevel,
+    pub registered_at: u64,
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+pub struct Policy {
+    pub policy_id: String,
+    pub contract_id: String,
+    pub buyer: Principal,
+    pub coverage_amount: u64,    // demo “stablecoin” units
+    pub premium_paid: u64,
+    pub active: bool,
+    pub purchased_at: u64,
+    pub expires_at: u64,         // epoch ns
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+pub enum ClaimStatus { Filed, Approved, Rejected, Paid }
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+pub struct Claim {
+    pub claim_id: String,
+    pub policy_id: String,
+    pub filed_by: Principal,
+    pub reason: String,
+    pub evidence_uri: String,
+    pub filed_at: u64,
+    pub status: ClaimStatus,
+    pub approvals: BTreeSet<Principal>,
+    pub rejections: BTreeSet<Principal>,
+    pub payout_amount: u64,
+    pub paid_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+pub struct Config {
+    pub committee: BTreeSet<Principal>,
+    pub approval_threshold: u32, // e.g., 2 of N
+    pub default_duration_ns: u64,
+}
+
+#[derive(Default, CandidType, Deserialize, Clone)]
+pub struct State {
+    contracts: BTreeMap<String, ContractMeta>,
+    policies:  BTreeMap<String, Policy>,
+    claims:    BTreeMap<String, Claim>,
+    config:    Option<Config>,
+    balances:  BTreeMap<Principal, u64>, // demo ledger: principal -> balance
+    treasury:  u64,                       // premiums accumulate here
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+fn premium_bp(risk: &RiskLevel) -> u64 {
+    match risk {
+        RiskLevel::Low => 100,      // 1%
+        RiskLevel::Medium => 200,   // 2%
+        RiskLevel::High => 400,     // 4%
+    }
+}
+
+fn ensure_committee(p: &Principal) -> Result<(), String> {
+    STATE.with(|s| {
+        let st = s.borrow();
+        let Some(cfg) = &st.config else { return Err("Config not set".into()); };
+        if cfg.committee.contains(p) { Ok(()) } else { Err("Not a committee member".into()) }
+    })
+}
+
+#[init]
+fn init(committee: Vec<Principal>, approval_threshold: u32, default_duration_days: u32) {
+    let cfg = Config {
+        committee: committee.into_iter().collect(),
+        approval_threshold,
+        default_duration_ns: (default_duration_days as u64) * 24 * 60 * 60 * 1_000_000_000,
+    };
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.config = Some(cfg);
+        st.treasury = 1_000_000_000; // seed demo treasury
+    });
+}
+
+#[pre_upgrade]
+fn pre_upgrade() {
+    let st = STATE.with(|s| s.borrow().clone());
+    ic_cdk::storage::stable_save((st,)).expect("stable save failed");
+}
+
+#[post_upgrade]
+fn post_upgrade() {
+    let (st,): (State,) = ic_cdk::storage::stable_restore().expect("stable restore failed");
+    STATE.with(|s| *s.borrow_mut() = st);
+}
+
+#[update]
+fn register_contract(contract_id: String, risk: RiskLevel) -> Result<(), String> {
+    let owner = caller();
+    let meta = ContractMeta { id: contract_id.clone(), owner, risk, registered_at: time() };
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.contracts.contains_key(&contract_id) {
+            return Err("Already registered".into());
+        }
+        st.contracts.insert(contract_id, meta);
+        Ok(())
+    })
+}
+
+#[query]
+fn quote_premium(contract_id: String, coverage_amount: u64) -> Result<u64, String> {
+    STATE.with(|s| {
+        let st = s.borrow();
+        let meta = st.contracts.get(&contract_id).ok_or("Unknown contract")?;
+        let bp = premium_bp(&meta.risk);
+        Ok(coverage_amount * bp / 10_000)
+    })
+}
+
+#[update]
+fn deposit_demo(amount: u64) {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let bal = st.balances.entry(caller()).or_default();
+        *bal += amount;
+    })
+}
+
+#[query]
+fn balance_of(p: Option<Principal>) -> u64 {
+    let who = p.unwrap_or_else(caller);
+    STATE.with(|s| *s.borrow().balances.get(&who).unwrap_or(&0))
+}
+
+#[update]
+fn buy_policy(policy_id: String, contract_id: String, coverage_amount: u64, duration_days: Option<u32>) -> Result<(), String> {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let meta = st.contracts.get(&contract_id).ok_or("Unknown contract")?.clone();
+        if st.policies.contains_key(&policy_id) { return Err("Policy id exists".into()); }
+
+        let premium = coverage_amount * premium_bp(&meta.risk) / 10_000;
+
+        let buyer = caller();
+        let bal = st.balances.entry(buyer).or_default();
+        if *bal < premium { return Err("Insufficient balance for premium".into()); }
+
+        *bal -= premium;
+        st.treasury += premium;
+
+        let now = time();
+        let dur_ns = duration_days
+            .map(|d| (d as u64)*24*60*60*1_000_000_000)
+            .unwrap_or_else(|| st.config.as_ref().unwrap().default_duration_ns);
+
+        let pol = Policy {
+            policy_id: policy_id.clone(),
+            contract_id,
+            buyer,
+            coverage_amount,
+            premium_paid: premium,
+            active: true,
+            purchased_at: now,
+            expires_at: now + dur_ns,
+        };
+        st.policies.insert(policy_id, pol);
+        Ok(())
+    })
+}
+
+#[update]
+fn file_claim(claim_id: String, policy_id: String, reason: String, evidence_uri: String, payout_amount: u64) -> Result<(), String> {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let pol = st.policies.get(&policy_id).ok_or("Unknown policy")?.clone();
+        if !pol.active { return Err("Policy inactive".into()); }
+        if pol.expires_at < time() { return Err("Policy expired".into()); }
+        if st.claims.contains_key(&claim_id) { return Err("Claim id exists".into()); }
+        if payout_amount > pol.coverage_amount { return Err("Payout exceeds coverage".into()); }
+
+        let claim = Claim {
+            claim_id: claim_id.clone(),
+            policy_id,
+            filed_by: caller(),
+            reason,
+            evidence_uri,
+            filed_at: time(),
+            status: ClaimStatus::Filed,
+            approvals: BTreeSet::new(),
+            rejections: BTreeSet::new(),
+            payout_amount,
+            paid_at: None,
+        };
+        st.claims.insert(claim_id, claim);
+        Ok(())
+    })
+}
+
+#[update]
+fn vote_claim(claim_id: String, approve: bool) -> Result<(ClaimStatus, u32, u32), String> {
+    let voter = caller();
+    ensure_committee(&voter)?;
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let cfg = st.config.as_ref().ok_or("Config missing")?.clone();
+        let cl = st.claims.get_mut(&claim_id).ok_or("Unknown claim")?;
+
+        if !matches!(cl.status, ClaimStatus::Filed) { return Err("Claim not votable".into()); }
+
+        cl.approvals.remove(&voter);
+        cl.rejections.remove(&voter);
+        if approve { cl.approvals.insert(voter); } else { cl.rejections.insert(voter); }
+
+        let yes = cl.approvals.len() as u32;
+        let no  = cl.rejections.len() as u32;
+
+        if yes >= cfg.approval_threshold {
+            cl.status = ClaimStatus::Approved;
+        } else if no >= cfg.approval_threshold {
+            cl.status = ClaimStatus::Rejected;
+        }
+        Ok((cl.status.clone(), yes, no))
+    })
+}
+
+#[update]
+fn pay_claim(claim_id: String) -> Result<ClaimStatus, String> {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let cl = st.claims.get_mut(&claim_id).ok_or("Unknown claim")?;
+        if !matches!(cl.status, ClaimStatus::Approved) { return Err("Claim not approved".into()); }
+        let pol = st.policies.get(&cl.policy_id).ok_or("Policy missing")?.clone();
+
+        if st.treasury < cl.payout_amount { return Err("Treasury insufficient".into()); }
+        st.treasury -= cl.payout_amount;
+        let bal = st.balances.entry(pol.buyer).or_default();
+        *bal += cl.payout_amount;
+
+        cl.status = ClaimStatus::Paid;
+        cl.paid_at = Some(time());
+        Ok(cl.status.clone())
+    })
+}
+
+#[query]
+fn get_contract(id: String) -> Option<ContractMeta> {
+    STATE.with(|s| s.borrow().contracts.get(&id).cloned())
+}
+
+#[query]
+fn get_policy(id: String) -> Option<Policy> {
+    STATE.with(|s| s.borrow().policies.get(&id).cloned())
+}
+
+#[query]
+fn get_claim(id: String) -> Option<Claim> {
+    STATE.with(|s| s.borrow().claims.get(&id).cloned())
+}
+
+#[query]
+fn treasury_balance() -> u64 {
+    STATE.with(|s| s.borrow().treasury)
+}
+
+// Quick Candid export (lets the UI build IDL without a .did file)
+#[query(name = "__get_candid_interface_tmp_hack")]
+fn export_candid() -> String {
+    candid::export_service!();
+    __export_service()
+}
